@@ -1,51 +1,67 @@
-
 from kafka import KafkaProducer
 import json
 import datetime
 import pandas as pd
 from time import sleep
 
+TOPIC_MAP = {
+    "HeartRate":       "patient.heartrate",
+    "Temperature":     "patient.temperature",
+    "OxygenLevel":     "patient.oxygenlevel",
+    "BloodPressure":   "patient.bloodpressure",
+    "RespiratoryRate": "patient.respiratoryrate",
+}
 
+def get_alert_level(metric, value):
+    thresholds = {
+        "HeartRate":       {"warning": (50, 120),  "critical": (40, 150)},
+        "Temperature":     {"warning": (37.2, 38.0),"critical": (35.0, 39.5)},
+        "OxygenLevel":     {"warning": (93, 95),   "critical": (0, 90)},
+        "BloodPressure":   {"warning": (120, 130), "critical": (70, 180)},
+        "RespiratoryRate": {"warning": (10, 24),   "critical": (8, 30)},
+    }
+    t = thresholds.get(metric)
+    if not t:
+        return "normal"
+    w_low, w_high = t["warning"]
+    c_low, c_high = t["critical"]
+    if value < c_low or value > c_high:
+        return "critical"
+    elif value < w_low or value > w_high:
+        return "warning"
+    return "normal"
 
-def data_to_kafka(nb=10,n=5): 
-                                                       
+producer = KafkaProducer(
+    bootstrap_servers="localhost:9092",
+    value_serializer=lambda v: json.dumps(v).encode("utf-8")
+)
 
-        #create kafka producer
-    producer = KafkaProducer(bootstrap_servers= 'localhost:9092',
-                       value_serializer=lambda v: json.dumps(v).encode('utf-8'))
-  
-   
-    data= pd.read_csv('../Data/sensors.csv',sep=',').iloc[:nb,:]
-    print(data)
-    for  i in data.index :
-        X= data.iloc[[i],:]
-        #print(X.columns)
-        if 'temperature' in X.columns:              
-            type_record= X.loc[i,'temperature']
-            
-            #X= X.drop('temperature',axis=1)
-                                ## type_record is a variable that identify the label of each record read.
-        
-        
-            if type_record>39:
-            
-                topic_name = "fire"  
-            else:                              ## The kafka Topic is specified based on the type_record value(1 or 0)
+data = pd.read_csv("../Data/sensors.csv")
 
-                topic_name= "normal"
-            
-        
-            doc= X.to_dict('records')[0]
-            doc['date']=str(datetime.datetime.now().date())
-            doc['time']=str(datetime.datetime.now().time())[:5]
-            doc['Sensor_ID'] = i+1
-            producer.send(topic_name,doc)
-            
-            print("this data is urgent !!!" if type_record>39 else "this data is normal")
-            
-            sleep(n)
-            producer.flush()
+for i in data.index:
+    row = data.iloc[i].to_dict()
+    metric = str(row.get("Metric", "Temperature"))
+    value  = float(row.get("Value", row.get("temperature", 0)))
+    alert_level = get_alert_level(metric, value)
+    main_topic  = TOPIC_MAP.get(metric, "patient.temperature")
+    doc = {
+        "Timestamp":  str(row.get("Timestamp", datetime.datetime.now())),
+        "PatientID":  str(row.get("PatientID", "P-0001")),
+        "DeviceID":   str(row.get("DeviceID",  "DEV-001")),
+        "Metric":     metric,
+        "Value":      value,
+        "Unit":       str(row.get("Unit", "")),
+        "AlertLevel": alert_level,
+    }
+    producer.send(main_topic, doc)
+    if alert_level == "critical":
+        producer.send("patient.alerts.critical", doc)
+        print(f"CRITICAL - {metric} = {value} -> {main_topic} + patient.alerts.critical")
+    elif alert_level == "warning":
+        producer.send("patient.alerts.warning", doc)
+        print(f"WARNING  - {metric} = {value} -> {main_topic} + patient.alerts.warning")
+    else:
+        print(f"normal   - {metric} = {value} -> {main_topic}")
+    sleep(1)
 
-
-                                                	
-data_to_kafka(nb=6) ## Read 6 inputs from data source file
+producer.flush()
